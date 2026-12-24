@@ -381,7 +381,7 @@ async fn challenge(
 <style nonce="{nonce}">
 :root {{ color-scheme: light dark; font: 16px system-ui, sans-serif; }}
 body {{ margin: 0; background: transparent; }}
-form {{ display: grid; gap: .75rem; justify-items: start; }}
+main {{ display: grid; gap: .75rem; justify-items: start; }}
 </style>
 <script nonce="{nonce}">
 const client = {client};
@@ -410,11 +410,11 @@ document.addEventListener("error", event => {{
 <body>
 <main>
 <p id="challenge-error" role="alert" hidden>Access verification could not start. Reload the page to retry.</p>
-<form id="challenge-form" action="{CHALLENGE}" method="post">
+<form id="challenge-form" action="{CHALLENGE}" method="post" hidden>
 <input type="hidden" name="state" value="{state}">
 <input type="hidden" name="response">
-{markup}
 </form>
+{markup}
 </main>
 </body>
 </html>"#
@@ -423,7 +423,7 @@ document.addEventListener("error", event => {{
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&format!(
-            "{}; style-src 'nonce-{nonce}'; form-action 'self'; frame-ancestors {}",
+            "{}; form-action 'self'; frame-ancestors {}",
             widget.content_security_policy, frontend
         ))
         .map_err(|_| UNAVAILABLE)?,

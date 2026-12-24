@@ -55,7 +55,7 @@ impl Turnstile {
 <script id="challenge-api" src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>"#
             ),
             content_security_policy: format!(
-                "default-src 'none'; script-src 'nonce-{script_nonce}' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; base-uri 'none'"
+                "default-src 'none'; script-src 'nonce-{script_nonce}' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'nonce-{script_nonce}'; base-uri 'none'"
             ),
         }
     }
