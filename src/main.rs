@@ -64,7 +64,8 @@ struct Grants {
 }
 
 struct Grant {
-    flow: Flow,
+    state: String,
+    flow_expires: u64,
     expires: u64,
 }
 
@@ -97,7 +98,7 @@ struct Access {
 
 struct ClientCode {
     origin: String,
-    access: Access,
+    token: String,
     expires: u64,
 }
 
@@ -217,27 +218,37 @@ impl Gate {
         Ok(URL_SAFE_NO_PAD.encode(bytes))
     }
 
-    fn seal<T: Serialize>(&self, purpose: &str, value: &T) -> GateResult<String> {
+    fn seal<T: Serialize>(
+        &self,
+        purpose: &str,
+        value: &T,
+        client_ip: IpAddr,
+    ) -> GateResult<String> {
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(value).map_err(|_| UNAVAILABLE)?);
-        let message = format!("{purpose}.{payload}");
+        let message = format!("{purpose}.{payload}.{client_ip}");
         let signature = URL_SAFE_NO_PAD.encode(hmac::sign(&self.key, message.as_bytes()));
         Ok(format!("{payload}.{signature}"))
     }
 
-    fn open<T: DeserializeOwned>(&self, purpose: &str, value: &str) -> Option<T> {
+    fn open<T: DeserializeOwned>(
+        &self,
+        purpose: &str,
+        value: &str,
+        client_ip: IpAddr,
+    ) -> Option<T> {
         let (payload, signature) = value.split_once('.')?;
         let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
         hmac::verify(
             &self.key,
-            format!("{purpose}.{payload}").as_bytes(),
+            format!("{purpose}.{payload}.{client_ip}").as_bytes(),
             &signature,
         )
         .ok()?;
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
     }
 
-    fn flow(&self, encoded: &str) -> GateResult<Flow> {
-        self.open::<Flow>("flow", encoded)
+    fn flow(&self, encoded: &str, client_ip: IpAddr) -> GateResult<Flow> {
+        self.open::<Flow>("flow", encoded, client_ip)
             .filter(|flow| flow.expires > now())
             .ok_or(FORBIDDEN)
     }
@@ -260,7 +271,13 @@ impl Gate {
         Ok(())
     }
 
-    fn issue_client_code(&self, origin: String, access: Access) -> GateResult<String> {
+    fn issue_client_code(
+        &self,
+        origin: String,
+        access: Access,
+        client_ip: IpAddr,
+    ) -> GateResult<String> {
+        let token = self.seal("request-access", &access, client_ip)?;
         let now = now();
         let mut grants = self.grants.lock().map_err(|_| UNAVAILABLE)?;
         grants.client_codes.retain(|_, entry| entry.expires > now);
@@ -273,7 +290,7 @@ impl Gate {
             ClientCode {
                 expires: access.expires.min(now.saturating_add(CLIENT_CODE_TTL)),
                 origin,
-                access,
+                token,
             },
         );
         Ok(code)
@@ -285,7 +302,7 @@ async fn authorize(State(gate): State<Arc<Gate>>, headers: HeaderMap) -> GateRes
         .and_then(|value| value.strip_prefix("EchGate "))
         .ok_or(FORBIDDEN)?;
     let access = gate
-        .open::<Access>("request-access", token)
+        .open::<Access>("request-access", token, client_ip(&headers)?)
         .ok_or(FORBIDDEN)?;
     let request_origin = origin(&headers)?;
     let frontend = field(&headers, "origin").unwrap_or(&request_origin);
@@ -336,7 +353,7 @@ async fn client_challenge(
             binding: query.binding,
         },
     };
-    let state = gate.seal("flow", &flow)?;
+    let state = gate.seal("flow", &flow, client_ip(&headers)?)?;
     redirect(&format!("https://{hostname}{CHALLENGE}?state={state}"))
 }
 
@@ -345,7 +362,7 @@ async fn challenge(
     headers: HeaderMap,
     Query(query): Query<ChallengeQuery>,
 ) -> GateResult<Response> {
-    let flow = gate.flow(&query.state)?;
+    let flow = gate.flow(&query.state, client_ip(&headers)?)?;
     gate.challenge_origin(&headers, &flow)?;
     let frontend = &flow.client.frontend;
     let nonce = gate.random_id()?;
@@ -419,7 +436,8 @@ async fn verify(
     headers: HeaderMap,
     Form(form): Form<VerifyForm>,
 ) -> GateResult<Response> {
-    let flow = gate.flow(&form.state)?;
+    let client_ip = client_ip(&headers)?;
+    let flow = gate.flow(&form.state, client_ip)?;
     gate.challenge_origin(&headers, &flow)?;
     if form.response.is_empty() {
         return Err(BAD_REQUEST);
@@ -430,16 +448,21 @@ async fn verify(
         .map_err(|_| UNAVAILABLE)?;
     if !gate
         .provider
-        .verify(&form.response, &flow.hostname, &flow.nonce)
+        .verify(&form.response, &flow.hostname, &flow.nonce, client_ip)
         .await?
     {
         return Err(FORBIDDEN);
     }
     let token = Sha256::digest(form.response.as_bytes()).into();
-    finish_challenge(&gate, flow, token)
+    finish_challenge(&gate, flow, form.state, token)
 }
 
-fn finish_challenge(gate: &Gate, flow: Flow, token: [u8; 32]) -> GateResult<Response> {
+fn finish_challenge(
+    gate: &Gate,
+    flow: Flow,
+    state: String,
+    token: [u8; 32],
+) -> GateResult<Response> {
     let code = gate.random_id()?;
     let callback = format!("{}{CALLBACK}?code={code}", flow.origin);
     let destination = serde_json::to_string(&callback).map_err(|_| UNAVAILABLE)?;
@@ -450,7 +473,7 @@ fn finish_challenge(gate: &Gate, flow: Flow, token: [u8; 32]) -> GateResult<Resp
     )?;
     let now = now();
     let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
-    grants.pending.retain(|_, grant| grant.flow.expires > now);
+    grants.pending.retain(|_, grant| grant.flow_expires > now);
     grants.used_tokens.retain(|_, expires| *expires > now);
     if flow.expires <= now || grants.used_tokens.contains_key(&token) {
         return Err(FORBIDDEN);
@@ -464,7 +487,8 @@ fn finish_challenge(gate: &Gate, flow: Flow, token: [u8; 32]) -> GateResult<Resp
     grants.pending.insert(
         code,
         Grant {
-            flow,
+            state,
+            flow_expires: flow.expires,
             expires: now.saturating_add(FLOW_TTL),
         },
     );
@@ -478,17 +502,21 @@ async fn callback(
 ) -> GateResult<Response> {
     let origin = origin(&headers)?;
     let hostname = gate.verification_hostname(&headers)?;
-    let Grant { flow, expires } = {
+    let client_ip = client_ip(&headers)?;
+    let (flow, expires) = {
         let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
-        let flow = &grants.pending.get(&query.code).ok_or(FORBIDDEN)?.flow;
-        if flow.expires <= now()
-            || flow.origin != origin
+        let grant = grants.pending.get(&query.code).ok_or(FORBIDDEN)?;
+        let flow = gate.flow(&grant.state, client_ip)?;
+        if flow.origin != origin
             || flow.hostname != hostname
             || field(&headers, "x-ech-gate-audience") != Some(flow.client.audience.as_str())
         {
             return Err(FORBIDDEN);
         }
-        grants.pending.remove(&query.code).ok_or(FORBIDDEN)?
+        (
+            flow,
+            grants.pending.remove(&query.code).ok_or(FORBIDDEN)?.expires,
+        )
     };
     let client = flow.client;
     let code = gate.issue_client_code(
@@ -501,6 +529,7 @@ async fn callback(
             expires,
             binding: client.binding,
         },
+        client_ip,
     )?;
     let frontend = serde_json::to_string(&client.frontend).map_err(|_| UNAVAILABLE)?;
     let channel = client.channel;
@@ -542,18 +571,21 @@ async fn client_session(
 
 fn redeem_client_code(gate: &Gate, headers: &HeaderMap, code: &str) -> GateResult<Response> {
     let origin = origin(headers)?;
+    let client_ip = client_ip(headers)?;
     let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
     let entry = grants.client_codes.get(code).ok_or(FORBIDDEN)?;
-    let access = &entry.access;
+    let access = gate
+        .open::<Access>("request-access", &entry.token, client_ip)
+        .ok_or(FORBIDDEN)?;
     if entry.expires <= now()
         || origin != entry.origin
-        || !valid_access(gate, headers, access)
+        || !valid_access(gate, headers, &access)
         || field(headers, "origin") != Some(access.frontend.as_str())
     {
         return Err(FORBIDDEN);
     }
     let reply = AccessResponse {
-        token: gate.seal("request-access", access)?,
+        token: entry.token.clone(),
         expires: access.expires,
     };
     let body = serde_json::to_string(&reply).map_err(|_| UNAVAILABLE)?;
@@ -600,6 +632,13 @@ fn valid_origin(value: &str) -> bool {
 
 fn field<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
+}
+
+fn client_ip(headers: &HeaderMap) -> GateResult<IpAddr> {
+    field(headers, "x-ech-gate-client-ip")
+        .and_then(|value| value.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .ok_or(BAD_REQUEST)
 }
 
 fn origin(headers: &HeaderMap) -> GateResult<String> {

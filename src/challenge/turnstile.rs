@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -65,6 +65,7 @@ impl Turnstile {
         response: &str,
         hostname: &str,
         nonce: &str,
+        client_ip: IpAddr,
     ) -> GateResult<bool> {
         if response.len() > 2048 {
             return Err(BAD_REQUEST);
@@ -72,7 +73,11 @@ impl Turnstile {
         let verification = self
             .client
             .post("https://challenges.cloudflare.com/turnstile/v0/siteverify")
-            .form(&[("secret", self.secret_key.as_str()), ("response", response)])
+            .form(&[
+                ("secret", self.secret_key.as_str()),
+                ("response", response),
+                ("remoteip", &client_ip.to_string()),
+            ])
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)

@@ -1,6 +1,6 @@
 mod turnstile;
 
-use std::env;
+use std::{env, net::IpAddr};
 
 use anyhow::{Context, Result, bail};
 use turnstile::Turnstile;
@@ -36,9 +36,12 @@ impl Provider {
         response: &str,
         hostname: &str,
         nonce: &str,
+        client_ip: IpAddr,
     ) -> GateResult<bool> {
         match self {
-            Self::Turnstile(provider) => provider.verify(response, hostname, nonce).await,
+            Self::Turnstile(provider) => {
+                provider.verify(response, hostname, nonce, client_ip).await
+            }
         }
     }
 }
