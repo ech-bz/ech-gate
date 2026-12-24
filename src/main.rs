@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware,
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use challenge::Provider;
@@ -31,16 +31,10 @@ const CHALLENGE: &str = "/_ech_gate/challenge";
 const CALLBACK: &str = "/_ech_gate/callback";
 const CLIENT: &str = "/_ech_gate/client";
 const CLIENT_SESSION: &str = "/_ech_gate/session";
-const FLOW_COOKIE: &str = "__Host-ech_gate_flow";
-const SESSION_COOKIE: &str = "__Host-ech_gate";
-const CLIENT_COOKIE: &str = "__Host-ech_gate_client";
-const VERIFIED_COOKIE: &str = "__Host-ech_gate_verified";
-const VERIFIED_CLIENT_COOKIE: &str = "__Host-ech_gate_verified_client";
 const FLOW_TTL: u64 = 300;
 const SESSION_TTL: u64 = 1800;
 const CLIENT_CODE_TTL: u64 = 60;
 const MAX_GRANTS: usize = 16384;
-const MAX_CLIENT_CODES_PER_SESSION: usize = 32;
 const BAD_REQUEST: GateError = (StatusCode::BAD_REQUEST, "Invalid access request.");
 const FORBIDDEN: GateError = (
     StatusCode::FORBIDDEN,
@@ -72,65 +66,46 @@ struct Grants {
 
 struct Grant {
     flow: Flow,
-    verification: Verification,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Verification {
-    hostname: String,
-    nonce: String,
     expires: u64,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize)]
 struct Flow {
     origin: String,
     hostname: String,
     nonce: String,
     expires: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    client: Option<Client>,
+    client: Client,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize)]
 struct Client {
     audience: String,
     frontend: String,
     channel: String,
-    #[serde(default)]
-    embedded: bool,
+    context: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct ClientSession {
-    origin: String,
+struct Access {
     audience: String,
     frontend: String,
-    expires: u64,
-    #[serde(default)]
     hostname: String,
-    #[serde(default)]
     nonce: String,
+    expires: u64,
+    context: Option<String>,
 }
 
 struct ClientCode {
-    session: ClientSession,
-    expires: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ReturnTarget {
-    flow: Flow,
-    path: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Session {
     origin: String,
-    nonce: String,
+    access: Access,
     expires: u64,
-    #[serde(default)]
-    hostname: String,
+}
+
+#[derive(Serialize)]
+struct AccessResponse {
+    token: String,
+    expires: u64,
 }
 
 #[derive(Deserialize)]
@@ -153,14 +128,12 @@ struct CallbackQuery {
 struct ClientQuery {
     frontend: String,
     channel: String,
-    #[serde(default)]
-    embedded: bool,
+    context: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ClientForm {
-    code: Option<String>,
-    target: Option<String>,
+    code: String,
 }
 
 #[tokio::main]
@@ -202,7 +175,7 @@ async fn main() -> Result<()> {
         .route(CHALLENGE, get(challenge).post(verify))
         .route(CALLBACK, get(callback))
         .route(CLIENT, get(client_challenge))
-        .route(CLIENT_SESSION, get(check_client).post(client_session))
+        .route(CLIENT_SESSION, post(client_session))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::map_response(private_response))
         .with_state(gate);
@@ -288,44 +261,20 @@ impl Gate {
         Ok(())
     }
 
-    fn matches_hostname(&self, headers: &HeaderMap, hostname: &str) -> bool {
-        hostname.is_empty() || self.verification_hostname(headers) == Ok(hostname)
-    }
-
-    fn session(&self, headers: &HeaderMap, origin: &str) -> Option<Session> {
-        let session = self.open::<Session>("session", field(headers, "x-ech-gate-session")?)?;
-        (session.origin == origin
-            && session.expires > now()
-            && self.matches_hostname(headers, &session.hostname))
-        .then_some(session)
-    }
-
-    fn issue_client_code(&self, session: ClientSession) -> GateResult<String> {
+    fn issue_client_code(&self, origin: String, access: Access) -> GateResult<String> {
         let now = now();
         let mut grants = self.grants.lock().map_err(|_| UNAVAILABLE)?;
-        grants.client_codes.retain(|_, value| value.expires > now);
-        let mut pending = 0;
-        for (code, entry) in &grants.client_codes {
-            if entry.session.nonce == session.nonce {
-                if entry.session.origin == session.origin
-                    && entry.session.frontend == session.frontend
-                    && entry.session.audience == session.audience
-                    && entry.session.hostname == session.hostname
-                {
-                    return Ok(code.clone());
-                }
-                pending += 1;
-            }
-        }
-        if grants.client_codes.len() >= MAX_GRANTS || pending >= MAX_CLIENT_CODES_PER_SESSION {
+        grants.client_codes.retain(|_, entry| entry.expires > now);
+        if grants.client_codes.len() >= MAX_GRANTS {
             return Err(UNAVAILABLE);
         }
         let code = self.random_id()?;
         grants.client_codes.insert(
             code.clone(),
             ClientCode {
-                expires: session.expires.min(now.saturating_add(CLIENT_CODE_TTL)),
-                session,
+                expires: access.expires.min(now.saturating_add(CLIENT_CODE_TTL)),
+                origin,
+                access,
             },
         );
         Ok(code)
@@ -333,42 +282,27 @@ impl Gate {
 }
 
 async fn authorize(State(gate): State<Arc<Gate>>, headers: HeaderMap) -> GateResult<Response> {
-    let origin = origin(&headers)?;
-    if gate.session(&headers, &origin).is_some() {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    if let Some(session) = field(&headers, "x-ech-gate-client-session")
-        .and_then(|value| gate.open::<ClientSession>("client-session", value))
-        && session.origin == origin
-        && valid_client(&gate, &headers, &session)
-        && match field(&headers, "origin") {
-            Some(frontend) => frontend == session.frontend,
-            None => matches!(field(&headers, "x-ech-gate-method"), Some("GET" | "HEAD")),
-        }
-    {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    if field(&headers, "x-ech-gate-method") != Some("GET")
-        || field(&headers, "x-ech-gate-mode").is_some_and(|mode| mode != "navigate")
-    {
+    let token = field(&headers, "authorization")
+        .and_then(|value| value.strip_prefix("EchGate "))
+        .ok_or(FORBIDDEN)?;
+    let access = gate.open::<Access>("access", token).ok_or(FORBIDDEN)?;
+    let request_origin = origin(&headers)?;
+    let frontend = field(&headers, "origin").unwrap_or(&request_origin);
+    if frontend != access.frontend || !valid_access(&gate, &headers, &access) {
         return Err(FORBIDDEN);
     }
-    let path = field(&headers, "x-ech-gate-path").ok_or(BAD_REQUEST)?;
-    if !path.starts_with('/')
-        || path.starts_with("//")
-        || path.len() > 2048
-        || path.contains(['\\', '#'])
-        || path.parse::<http::uri::PathAndQuery>().is_err()
-    {
-        return Err(BAD_REQUEST);
-    }
-    begin_challenge(
-        &gate,
-        origin,
-        gate.verification_hostname(&headers)?,
-        path,
-        None,
-    )
+    let verification = format!(
+        "{}:{}:{}",
+        access.nonce,
+        access.expires,
+        access.context.as_deref().unwrap_or_default()
+    );
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        "x-ech-gate-verification",
+        HeaderValue::from_str(&verification).map_err(|_| UNAVAILABLE)?,
+    );
+    Ok(response)
 }
 
 async fn client_challenge(
@@ -382,64 +316,33 @@ async fn client_challenge(
             .channel
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        || query.context.as_ref().is_some_and(|context| {
+            context.is_empty()
+                || context.len() > 128
+                || !context
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
         || field(&headers, "sec-fetch-mode").is_some_and(|mode| mode != "navigate")
     {
         return Err(BAD_REQUEST);
     }
     let audience = field(&headers, "x-ech-gate-audience").ok_or(BAD_REQUEST)?;
-    let client = Client {
-        audience: audience.into(),
-        frontend: query.frontend,
-        channel: query.channel,
-        embedded: query.embedded,
-    };
-    begin_challenge(
-        &gate,
-        origin(&headers)?,
-        gate.verification_hostname(&headers)?,
-        "/",
-        Some(client),
-    )
-}
-
-fn begin_challenge(
-    gate: &Gate,
-    origin: String,
-    hostname: &str,
-    path: &str,
-    client: Option<Client>,
-) -> GateResult<Response> {
+    let hostname = gate.verification_hostname(&headers)?;
     let flow = Flow {
-        origin,
+        origin: origin(&headers)?,
         hostname: hostname.into(),
         nonce: gate.random_id()?,
         expires: now().saturating_add(FLOW_TTL),
-        client,
+        client: Client {
+            audience: audience.into(),
+            frontend: query.frontend,
+            channel: query.channel,
+            context: query.context,
+        },
     };
     let state = gate.seal("flow", &flow)?;
-    let mut response = redirect(&format!("https://{hostname}{CHALLENGE}?state={state}"))?;
-    if embedded_frontend(&flow).is_some() {
-        return Ok(response);
-    }
-    let target = gate.seal(
-        "return",
-        &ReturnTarget {
-            flow,
-            path: path.into(),
-        },
-    )?;
-    if target.len() > 3600 {
-        return Err(BAD_REQUEST);
-    }
-    set_cookie(&mut response, FLOW_COOKIE, &target, FLOW_TTL)?;
-    Ok(response)
-}
-
-fn embedded_frontend(flow: &Flow) -> Option<&str> {
-    flow.client
-        .as_ref()
-        .filter(|client| client.embedded)
-        .map(|client| client.frontend.as_str())
+    redirect(&format!("https://{hostname}{CHALLENGE}?state={state}"))
 }
 
 async fn challenge(
@@ -449,38 +352,13 @@ async fn challenge(
 ) -> GateResult<Response> {
     let flow = gate.flow(&query.state)?;
     gate.challenge_origin(&headers, &flow)?;
-    let cookie = if embedded_frontend(&flow).is_some() {
-        "x-ech-gate-verified-client"
-    } else {
-        "x-ech-gate-verified"
-    };
-    if let Some(verification) =
-        field(&headers, cookie).and_then(|value| gate.open::<Verification>("verification", value))
-        && verification.hostname == flow.hostname
-        && verification.expires > now()
-    {
-        return finish_challenge(&gate, flow, verification, None);
-    }
-    let frontend = embedded_frontend(&flow);
+    let frontend = &flow.client.frontend;
     let nonce = gate.random_id()?;
-    let widget = gate
-        .provider
-        .widget(&flow.nonce, &nonce, frontend.is_some());
-    let client = serde_json::to_string(
-        &flow
-            .client
-            .as_ref()
-            .filter(|client| client.embedded)
-            .map(|client| (&client.frontend, &client.channel)),
-    )
-    .map_err(|_| UNAVAILABLE)?;
+    let widget = gate.provider.widget(&flow.nonce, &nonce, true);
+    let client =
+        serde_json::to_string(&(frontend, &flow.client.channel)).map_err(|_| UNAVAILABLE)?;
     let state = query.state;
     let markup = widget.markup;
-    let heading = if frontend.is_some() {
-        ""
-    } else {
-        "<h1>Verify access</h1>"
-    };
     let mut response = Html(format!(
         r#"<!doctype html>
 <html lang="en">
@@ -496,10 +374,8 @@ form {{ display: grid; gap: .75rem; justify-items: start; }}
 <script nonce="{nonce}">
 const client = {client};
 function echGateNotify(status) {{
-    if (client) {{
-        const [frontend, channel] = client;
-        window.parent.postMessage({{ status, channel }}, frontend);
-    }}
+    const [frontend, channel] = client;
+    window.parent.postMessage({{ status, channel }}, frontend);
 }}
 function echGateInteraction() {{
     echGateNotify("interactive");
@@ -511,6 +387,7 @@ function echGateFailed() {{
 function echGateSolved(token) {{
     const form = document.getElementById("challenge-form");
     form.elements.namedItem("response").value = token;
+    echGateNotify("connecting");
     form.submit();
 }}
 document.addEventListener("error", event => {{
@@ -520,7 +397,6 @@ document.addEventListener("error", event => {{
 </head>
 <body>
 <main>
-{heading}
 <p id="challenge-error" role="alert" hidden>Access verification could not start. Reload the page to retry.</p>
 <form id="challenge-form" action="{CHALLENGE}" method="post">
 <input type="hidden" name="state" value="{state}">
@@ -536,8 +412,7 @@ document.addEventListener("error", event => {{
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&format!(
             "{}; style-src 'nonce-{nonce}'; form-action 'self'; frame-ancestors {}",
-            widget.content_security_policy,
-            frontend.unwrap_or("'none'")
+            widget.content_security_policy, frontend
         ))
         .map_err(|_| UNAVAILABLE)?,
     );
@@ -565,58 +440,39 @@ async fn verify(
     {
         return Err(FORBIDDEN);
     }
-    let verification = Verification {
-        hostname: flow.hostname.clone(),
-        nonce: flow.nonce.clone(),
-        expires: now().saturating_add(SESSION_TTL),
-    };
     let token = Sha256::digest(form.response.as_bytes()).into();
-    finish_challenge(&gate, flow, verification, Some(token))
+    finish_challenge(&gate, flow, token)
 }
 
-fn finish_challenge(
-    gate: &Gate,
-    flow: Flow,
-    verification: Verification,
-    token: Option<[u8; 32]>,
-) -> GateResult<Response> {
+fn finish_challenge(gate: &Gate, flow: Flow, token: [u8; 32]) -> GateResult<Response> {
     let code = gate.random_id()?;
     let callback = format!("{}{CALLBACK}?code={code}", flow.origin);
     let destination = serde_json::to_string(&callback).map_err(|_| UNAVAILABLE)?;
-    let frontend = embedded_frontend(&flow);
-    let mut response =
-        script_response(gate, frontend, &format!("location.replace({destination});"))?;
+    let response = script_response(
+        gate,
+        &flow.client.frontend,
+        &format!("location.replace({destination});"),
+    )?;
     let now = now();
     let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
-    grants
-        .pending
-        .retain(|_, grant| grant.flow.expires > now && grant.verification.expires > now);
-    if flow.expires <= now || verification.expires <= now {
+    grants.pending.retain(|_, grant| grant.flow.expires > now);
+    grants.used_tokens.retain(|_, expires| *expires > now);
+    if flow.expires <= now || grants.used_tokens.contains_key(&token) {
         return Err(FORBIDDEN);
     }
-    if grants.pending.len() >= MAX_GRANTS {
+    if grants.pending.len() >= MAX_GRANTS || grants.used_tokens.len() >= MAX_GRANTS {
         return Err(UNAVAILABLE);
     }
-    if let Some(token) = token {
-        grants.used_tokens.retain(|_, expiry| *expiry > now);
-        if grants.used_tokens.contains_key(&token) {
-            return Err(FORBIDDEN);
-        }
-        if grants.used_tokens.len() >= MAX_GRANTS {
-            return Err(UNAVAILABLE);
-        }
-        let value = gate.seal("verification", &verification)?;
-        let age = verification.expires - now;
-        if frontend.is_some() {
-            set_partitioned_cookie(&mut response, VERIFIED_CLIENT_COOKIE, &value, age)?;
-        } else {
-            set_cookie(&mut response, VERIFIED_COOKIE, &value, age)?;
-        }
-        grants
-            .used_tokens
-            .insert(token, now.saturating_add(FLOW_TTL));
-    }
-    grants.pending.insert(code, Grant { flow, verification });
+    grants
+        .used_tokens
+        .insert(token, now.saturating_add(FLOW_TTL));
+    grants.pending.insert(
+        code,
+        Grant {
+            flow,
+            expires: now.saturating_add(SESSION_TTL),
+        },
+    );
     Ok(response)
 }
 
@@ -627,83 +483,40 @@ async fn callback(
 ) -> GateResult<Response> {
     let origin = origin(&headers)?;
     let hostname = gate.verification_hostname(&headers)?;
-    let target = field(&headers, "x-ech-gate-flow")
-        .and_then(|value| gate.open::<ReturnTarget>("return", value));
-    let now = now();
-    let Grant { flow, verification } = {
+    let Grant { flow, expires } = {
         let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
-        let grant = grants.pending.get(&query.code).ok_or(FORBIDDEN)?;
-        let flow = &grant.flow;
-        if flow.expires <= now
-            || grant.verification.expires <= now
+        let flow = &grants.pending.get(&query.code).ok_or(FORBIDDEN)?.flow;
+        if flow.expires <= now()
             || flow.origin != origin
             || flow.hostname != hostname
-            || (embedded_frontend(flow).is_none()
-                && target.as_ref().is_none_or(|target| flow != &target.flow))
-            || flow.client.as_ref().is_some_and(|client| {
-                field(&headers, "x-ech-gate-audience") != Some(client.audience.as_str())
-            })
+            || field(&headers, "x-ech-gate-audience") != Some(flow.client.audience.as_str())
         {
             return Err(FORBIDDEN);
         }
         grants.pending.remove(&query.code).ok_or(FORBIDDEN)?
     };
-    let mut response = if let Some(client) = &flow.client {
-        client_callback(&gate, client, &origin, &verification)?
-    } else {
-        redirect(&target.ok_or(FORBIDDEN)?.path)?
-    };
-    if embedded_frontend(&flow).is_some() {
-        return Ok(response);
-    }
-    let age = verification.expires - now;
-    let session = gate.seal(
-        "session",
-        &Session {
-            origin,
-            nonce: verification.nonce,
-            expires: verification.expires,
-            hostname: verification.hostname,
+    let client = flow.client;
+    let code = gate.issue_client_code(
+        origin,
+        Access {
+            audience: client.audience,
+            frontend: client.frontend.clone(),
+            hostname: flow.hostname,
+            nonce: flow.nonce,
+            expires,
+            context: client.context,
         },
     )?;
-    set_cookie(&mut response, SESSION_COOKIE, &session, age)?;
-    set_cookie(&mut response, FLOW_COOKIE, "", 0)?;
-    Ok(response)
+    let frontend = serde_json::to_string(&client.frontend).map_err(|_| UNAVAILABLE)?;
+    let channel = client.channel;
+    script_response(
+        &gate,
+        &client.frontend,
+        &format!(r#"window.parent.postMessage({{channel:"{channel}",code:"{code}"}},{frontend});"#),
+    )
 }
 
-fn client_callback(
-    gate: &Gate,
-    client: &Client,
-    origin: &str,
-    verification: &Verification,
-) -> GateResult<Response> {
-    let code = gate.issue_client_code(ClientSession {
-        origin: origin.into(),
-        audience: client.audience.clone(),
-        frontend: client.frontend.clone(),
-        expires: verification.expires,
-        hostname: verification.hostname.clone(),
-        nonce: verification.nonce.clone(),
-    })?;
-    if client.embedded {
-        let frontend = serde_json::to_string(&client.frontend).map_err(|_| UNAVAILABLE)?;
-        let channel = &client.channel;
-        script_response(
-            gate,
-            Some(&client.frontend),
-            &format!(
-                r#"window.parent.postMessage({{channel:"{channel}",code:"{code}"}},{frontend});"#
-            ),
-        )
-    } else {
-        redirect(&format!(
-            "{}/#ech-gate={}&code={code}",
-            client.frontend, client.channel
-        ))
-    }
-}
-
-fn script_response(gate: &Gate, frontend: Option<&str>, script: &str) -> GateResult<Response> {
+fn script_response(gate: &Gate, frontend: &str, script: &str) -> GateResult<Response> {
     let nonce = gate.random_id()?;
     let mut response = Html(format!(
         r#"<!doctype html>
@@ -717,7 +530,7 @@ fn script_response(gate: &Gate, frontend: Option<&str>, script: &str) -> GateRes
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&format!(
             "default-src 'none'; script-src 'nonce-{nonce}'; base-uri 'none'; frame-ancestors {}",
-            frontend.unwrap_or("'none'")
+            frontend
         ))
         .map_err(|_| UNAVAILABLE)?,
     );
@@ -729,101 +542,34 @@ async fn client_session(
     headers: HeaderMap,
     Form(form): Form<ClientForm>,
 ) -> Response {
-    let reply = match (form.code, form.target) {
-        (Some(code), None) => redeem_client_code(&gate, &headers, &code),
-        (None, Some(target)) => transfer_client_session(&gate, &headers, target),
-        _ => Err(BAD_REQUEST),
-    };
-    client_response(&headers, reply)
+    client_response(&headers, redeem_client_code(&gate, &headers, &form.code))
 }
 
 fn redeem_client_code(gate: &Gate, headers: &HeaderMap, code: &str) -> GateResult<Response> {
     let origin = origin(headers)?;
     let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
     let entry = grants.client_codes.get(code).ok_or(FORBIDDEN)?;
-    let session = &entry.session;
+    let access = &entry.access;
     if entry.expires <= now()
-        || origin != session.origin
-        || !valid_client(gate, headers, session)
-        || field(headers, "origin") != Some(session.frontend.as_str())
+        || origin != entry.origin
+        || !valid_access(gate, headers, access)
+        || field(headers, "origin") != Some(access.frontend.as_str())
     {
         return Err(FORBIDDEN);
     }
-    let age = session.expires.saturating_sub(now());
-    let cookie = gate.seal("client-session", session)?;
+    let reply = AccessResponse {
+        token: gate.seal("access", access)?,
+        expires: access.expires,
+    };
+    let body = serde_json::to_string(&reply).map_err(|_| UNAVAILABLE)?;
     grants.client_codes.remove(code);
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    set_partitioned_cookie(&mut response, CLIENT_COOKIE, &cookie, age)?;
-    Ok(response)
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
-fn transfer_client_session(
-    gate: &Gate,
-    headers: &HeaderMap,
-    target: String,
-) -> GateResult<Response> {
-    if !target.starts_with("https://")
-        || !valid_origin(&target)
-        || Url::parse(&target).is_ok_and(|url| url.port().is_some())
-    {
-        return Err(BAD_REQUEST);
-    }
-    let mut session = authenticated_client(gate, headers)
-        .or_else(|_| client_from_navigation_session(gate, headers))?;
-    if field(headers, "origin") != Some(session.frontend.as_str()) || target == session.origin {
-        return Err(FORBIDDEN);
-    }
-    session.origin = target;
-    Ok(gate.issue_client_code(session)?.into_response())
-}
-
-fn client_from_navigation_session(gate: &Gate, headers: &HeaderMap) -> GateResult<ClientSession> {
-    let origin = origin(headers)?;
-    if field(headers, "origin") != Some(origin.as_str()) {
-        return Err(FORBIDDEN);
-    }
-    let session = gate
-        .session(headers, &origin)
-        .filter(|session| !session.hostname.is_empty())
-        .ok_or(FORBIDDEN)?;
-    Ok(ClientSession {
-        origin: origin.clone(),
-        audience: field(headers, "x-ech-gate-audience")
-            .ok_or(BAD_REQUEST)?
-            .into(),
-        frontend: origin,
-        expires: session.expires,
-        hostname: session.hostname,
-        nonce: session.nonce,
-    })
-}
-
-async fn check_client(State(gate): State<Arc<Gate>>, headers: HeaderMap) -> Response {
-    let reply =
-        authenticated_client(&gate, &headers).map(|_| StatusCode::NO_CONTENT.into_response());
-    client_response(&headers, reply)
-}
-
-fn authenticated_client(gate: &Gate, headers: &HeaderMap) -> GateResult<ClientSession> {
-    let origin = origin(headers)?;
-    let cookie = field(headers, "x-ech-gate-client-session").ok_or(FORBIDDEN)?;
-    let mut session = gate
-        .open::<ClientSession>("client-session", cookie)
-        .ok_or(FORBIDDEN)?;
-    if origin != session.origin || !valid_client(gate, headers, &session) {
-        return Err(FORBIDDEN);
-    }
-    if session.nonce.is_empty() {
-        session.nonce = URL_SAFE_NO_PAD.encode(Sha256::digest(cookie));
-    }
-    Ok(session)
-}
-
-fn valid_client(gate: &Gate, headers: &HeaderMap, session: &ClientSession) -> bool {
-    session.expires > now()
-        && gate.matches_hostname(headers, &session.hostname)
-        && field(headers, "x-ech-gate-audience") == Some(session.audience.as_str())
-        && field(headers, "origin").is_none_or(|value| value == session.frontend)
+fn valid_access(gate: &Gate, headers: &HeaderMap, access: &Access) -> bool {
+    access.expires > now()
+        && gate.verification_hostname(headers) == Ok(access.hostname.as_str())
+        && field(headers, "x-ech-gate-audience") == Some(access.audience.as_str())
 }
 
 fn client_response(headers: &HeaderMap, reply: GateResult<Response>) -> Response {
@@ -885,31 +631,6 @@ fn redirect(location: &str) -> GateResult<Response> {
         HeaderValue::from_str(location).map_err(|_| BAD_REQUEST)?,
     );
     Ok(response)
-}
-
-fn set_cookie(response: &mut Response, name: &str, value: &str, age: u64) -> GateResult<()> {
-    let cookie = format!("{name}={value}; Path=/; Max-Age={age}; Secure; HttpOnly; SameSite=Lax");
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).map_err(|_| UNAVAILABLE)?,
-    );
-    Ok(())
-}
-
-fn set_partitioned_cookie(
-    response: &mut Response,
-    name: &str,
-    value: &str,
-    age: u64,
-) -> GateResult<()> {
-    let cookie = format!(
-        "{name}={value}; Path=/; Max-Age={age}; Secure; HttpOnly; SameSite=None; Partitioned"
-    );
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&cookie).map_err(|_| UNAVAILABLE)?,
-    );
-    Ok(())
 }
 
 async fn private_response(mut response: Response) -> Response {
