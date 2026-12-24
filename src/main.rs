@@ -83,7 +83,6 @@ struct Client {
     audience: String,
     frontend: String,
     channel: String,
-    context: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,7 +92,6 @@ struct Access {
     hostname: String,
     nonce: String,
     expires: u64,
-    context: Option<String>,
 }
 
 struct ClientCode {
@@ -128,7 +126,6 @@ struct CallbackQuery {
 struct ClientQuery {
     frontend: String,
     channel: String,
-    context: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -291,12 +288,7 @@ async fn authorize(State(gate): State<Arc<Gate>>, headers: HeaderMap) -> GateRes
     if frontend != access.frontend || !valid_access(&gate, &headers, &access) {
         return Err(FORBIDDEN);
     }
-    let verification = format!(
-        "{}:{}:{}",
-        access.nonce,
-        access.expires,
-        access.context.as_deref().unwrap_or_default()
-    );
+    let verification = format!("{}:{}", access.nonce, access.expires);
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(
         "x-ech-gate-verification",
@@ -316,13 +308,6 @@ async fn client_challenge(
             .channel
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        || query.context.as_ref().is_some_and(|context| {
-            context.is_empty()
-                || context.len() > 128
-                || !context
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        })
         || field(&headers, "sec-fetch-mode").is_some_and(|mode| mode != "navigate")
     {
         return Err(BAD_REQUEST);
@@ -338,7 +323,6 @@ async fn client_challenge(
             audience: audience.into(),
             frontend: query.frontend,
             channel: query.channel,
-            context: query.context,
         },
     };
     let state = gate.seal("flow", &flow)?;
@@ -504,7 +488,6 @@ async fn callback(
             hostname: flow.hostname,
             nonce: flow.nonce,
             expires,
-            context: client.context,
         },
     )?;
     let frontend = serde_json::to_string(&client.frontend).map_err(|_| UNAVAILABLE)?;
