@@ -32,7 +32,6 @@ const CALLBACK: &str = "/_ech_gate/callback";
 const CLIENT: &str = "/_ech_gate/client";
 const CLIENT_SESSION: &str = "/_ech_gate/session";
 const FLOW_TTL: u64 = 300;
-const SESSION_TTL: u64 = 1800;
 const CLIENT_CODE_TTL: u64 = 60;
 const MAX_GRANTS: usize = 16384;
 const BAD_REQUEST: GateError = (StatusCode::BAD_REQUEST, "Invalid access request.");
@@ -83,6 +82,7 @@ struct Client {
     audience: String,
     frontend: String,
     channel: String,
+    binding: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +92,7 @@ struct Access {
     hostname: String,
     nonce: String,
     expires: u64,
+    binding: String,
 }
 
 struct ClientCode {
@@ -126,6 +127,7 @@ struct CallbackQuery {
 struct ClientQuery {
     frontend: String,
     channel: String,
+    binding: String,
 }
 
 #[derive(Deserialize)]
@@ -282,13 +284,15 @@ async fn authorize(State(gate): State<Arc<Gate>>, headers: HeaderMap) -> GateRes
     let token = field(&headers, "authorization")
         .and_then(|value| value.strip_prefix("EchGate "))
         .ok_or(FORBIDDEN)?;
-    let access = gate.open::<Access>("access", token).ok_or(FORBIDDEN)?;
+    let access = gate
+        .open::<Access>("request-access", token)
+        .ok_or(FORBIDDEN)?;
     let request_origin = origin(&headers)?;
     let frontend = field(&headers, "origin").unwrap_or(&request_origin);
     if frontend != access.frontend || !valid_access(&gate, &headers, &access) {
         return Err(FORBIDDEN);
     }
-    let verification = format!("{}:{}", access.nonce, access.expires);
+    let verification = format!("{}:{}:{}", access.nonce, access.expires, access.binding);
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(
         "x-ech-gate-verification",
@@ -308,6 +312,12 @@ async fn client_challenge(
             .channel
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        || query.binding.is_empty()
+        || query.binding.len() > 128
+        || !query
+            .binding
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         || field(&headers, "sec-fetch-mode").is_some_and(|mode| mode != "navigate")
     {
         return Err(BAD_REQUEST);
@@ -323,6 +333,7 @@ async fn client_challenge(
             audience: audience.into(),
             frontend: query.frontend,
             channel: query.channel,
+            binding: query.binding,
         },
     };
     let state = gate.seal("flow", &flow)?;
@@ -454,7 +465,7 @@ fn finish_challenge(gate: &Gate, flow: Flow, token: [u8; 32]) -> GateResult<Resp
         code,
         Grant {
             flow,
-            expires: now.saturating_add(SESSION_TTL),
+            expires: now.saturating_add(FLOW_TTL),
         },
     );
     Ok(response)
@@ -488,6 +499,7 @@ async fn callback(
             hostname: flow.hostname,
             nonce: flow.nonce,
             expires,
+            binding: client.binding,
         },
     )?;
     let frontend = serde_json::to_string(&client.frontend).map_err(|_| UNAVAILABLE)?;
@@ -541,7 +553,7 @@ fn redeem_client_code(gate: &Gate, headers: &HeaderMap, code: &str) -> GateResul
         return Err(FORBIDDEN);
     }
     let reply = AccessResponse {
-        token: gate.seal("access", access)?,
+        token: gate.seal("request-access", access)?,
         expires: access.expires,
     };
     let body = serde_json::to_string(&reply).map_err(|_| UNAVAILABLE)?;
