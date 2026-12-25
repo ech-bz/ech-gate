@@ -1,3 +1,4 @@
+mod gatecha;
 mod hcaptcha;
 mod turnstile;
 
@@ -9,12 +10,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use axum::body::Bytes;
+use gatecha::Gatecha;
 use hcaptcha::HCaptcha;
 use turnstile::Turnstile;
 
-use crate::GateResult;
+use crate::{Gate, GateResult};
 
 pub(crate) enum Provider {
+    Gatecha(Gatecha),
     Turnstile(Turnstile),
     HCaptcha(HCaptcha),
 }
@@ -22,6 +26,27 @@ pub(crate) enum Provider {
 pub(crate) struct Widget {
     pub(crate) markup: String,
     pub(crate) content_security_policy: String,
+}
+
+pub(crate) struct Round<'a> {
+    pub(crate) gate: &'a Gate,
+    pub(crate) hostname: &'a str,
+    pub(crate) nonce: &'a str,
+    pub(crate) client_ip: IpAddr,
+}
+
+impl Round<'_> {
+    pub(crate) fn seal(&self, purpose: &str, value: &str) -> GateResult<String> {
+        self.gate
+            .seal(purpose, &(self.nonce, value), self.client_ip)
+    }
+
+    pub(crate) fn open(&self, purpose: &str, proof: &str) -> Option<String> {
+        self.gate
+            .open::<(String, String)>(purpose, proof, self.client_ip)
+            .filter(|(nonce, _)| nonce == self.nonce)
+            .map(|(_, value)| value)
+    }
 }
 
 pub(crate) fn providers_from_env() -> Result<Vec<Arc<Provider>>> {
@@ -55,31 +80,42 @@ pub(crate) fn providers_from_env() -> Result<Vec<Arc<Provider>>> {
 impl Provider {
     fn from_name(name: &str) -> Result<Self> {
         match name {
+            "gatecha" => Ok(Self::Gatecha(Gatecha::from_env()?)),
             "turnstile" => Ok(Self::Turnstile(Turnstile::from_env()?)),
             "hcaptcha" => Ok(Self::HCaptcha(HCaptcha::from_env()?)),
             _ => bail!("unsupported challenge provider: {name}"),
         }
     }
 
-    pub(crate) fn widget(&self, nonce: &str, script_nonce: &str, compact: bool) -> Widget {
+    pub(crate) async fn script(&self, name: &str) -> GateResult<Option<Bytes>> {
         match self {
-            Self::Turnstile(provider) => provider.widget(nonce, script_nonce, compact),
-            Self::HCaptcha(provider) => provider.widget(script_nonce, compact),
+            Self::Gatecha(provider) => provider.script(name).await,
+            _ => Ok(None),
         }
     }
 
-    pub(crate) async fn verify(
+    pub(crate) async fn widget(
         &self,
-        response: &str,
-        hostname: &str,
-        nonce: &str,
-        client_ip: IpAddr,
-    ) -> GateResult<bool> {
+        round: &Round<'_>,
+        script_nonce: &str,
+        compact: bool,
+    ) -> GateResult<Widget> {
         match self {
+            Self::Gatecha(provider) => provider.widget(round, script_nonce).await,
+            Self::Turnstile(provider) => Ok(provider.widget(round.nonce, script_nonce, compact)),
+            Self::HCaptcha(provider) => Ok(provider.widget(script_nonce, compact)),
+        }
+    }
+
+    pub(crate) async fn verify(&self, round: &Round<'_>, response: &str) -> GateResult<bool> {
+        match self {
+            Self::Gatecha(provider) => provider.verify(round, response).await,
             Self::Turnstile(provider) => {
-                provider.verify(response, hostname, nonce, client_ip).await
+                provider
+                    .verify(response, round.hostname, round.nonce, round.client_ip)
+                    .await
             }
-            Self::HCaptcha(provider) => provider.verify(response, client_ip).await,
+            Self::HCaptcha(provider) => provider.verify(response, round.client_ip).await,
         }
     }
 }

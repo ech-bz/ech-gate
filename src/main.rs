@@ -10,7 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use challenge::{Provider, providers_from_env};
+use challenge::{Provider, Round, providers_from_env};
 use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
@@ -122,7 +122,8 @@ struct AccessResponse {
 
 #[derive(Deserialize)]
 struct ChallengeQuery {
-    state: String,
+    state: Option<String>,
+    asset: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -424,18 +425,41 @@ async fn challenge(
     headers: HeaderMap,
     Query(query): Query<ChallengeQuery>,
 ) -> GateResult<Response> {
-    let flow = gate.flow(&query.state, client_ip(&headers)?)?;
+    if let Some(asset) = query.asset.as_deref() {
+        gate.verification_hostname(&headers)?;
+        for provider in &gate.providers {
+            if let Some(script) = provider.script(asset).await? {
+                return Ok((
+                    [
+                        (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                        (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    ],
+                    script,
+                )
+                    .into_response());
+            }
+        }
+        return Err(FORBIDDEN);
+    }
+    let state = query.state.ok_or(BAD_REQUEST)?;
+    let client_ip = client_ip(&headers)?;
+    let flow = gate.flow(&state, client_ip)?;
     gate.challenge_origin(&headers, &flow)?;
     let step = gate.grants.lock().map_err(|_| UNAVAILABLE)?.step(&flow)?;
     let provider = gate.providers.get(step.index).ok_or(FORBIDDEN)?;
     let frontend = &flow.client.frontend;
     let nonce = gate.random_id()?;
-    let widget = provider.widget(&step.nonce, &nonce, true);
+    let round = Round {
+        gate: &gate,
+        hostname: &flow.hostname,
+        nonce: &step.nonce,
+        client_ip,
+    };
+    let widget = provider.widget(&round, &nonce, true).await?;
     let client =
         serde_json::to_string(&(frontend, &flow.client.channel)).map_err(|_| UNAVAILABLE)?;
     let markup = widget.markup;
     let step_nonce = step.nonce;
-    let state = query.state;
     let mut response = Html(format!(
         r#"<!doctype html>
 <html lang="en">
@@ -518,13 +542,17 @@ async fn verify(
         return Err(FORBIDDEN);
     }
     let provider = gate.providers.get(step.index).ok_or(FORBIDDEN)?;
+    let round = Round {
+        gate: &gate,
+        hostname: &flow.hostname,
+        nonce: &step.nonce,
+        client_ip,
+    };
     let slot = gate
         .verification_slots
         .try_acquire()
         .map_err(|_| UNAVAILABLE)?;
-    let accepted = provider
-        .verify(response, &flow.hostname, &step.nonce, client_ip)
-        .await?;
+    let accepted = provider.verify(&round, response).await?;
     drop(slot);
     if !accepted {
         if gate.providers.len() > 1 {
@@ -768,7 +796,8 @@ fn redirect(location: &str) -> GateResult<Response> {
 async fn private_response(mut response: Response) -> Response {
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     response.headers_mut().insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),

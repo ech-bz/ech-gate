@@ -17,6 +17,8 @@ RUN cargo build --locked --release
 
 FROM docker.io/library/debian:bookworm-slim AS server
 COPY --from=server-build /src/target/release/ech-gate /usr/local/bin/ech-gate
+ADD --checksum=sha256:e972ec6c32d2102eb868104b5216872ecea9fb971c365dff06ed7a0c2d5643fa https://cdn.jsdelivr.net/npm/altcha@3.9.0/dist/main/altcha.js /usr/local/share/ech-gate/altcha.js
+RUN chmod 0755 /usr/local/share/ech-gate && chmod 0644 /usr/local/share/ech-gate/altcha.js
 USER 65532:65532
 ENV ECH_GATE_BIND=0.0.0.0
 EXPOSE 8080
