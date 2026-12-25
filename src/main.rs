@@ -468,23 +468,24 @@ async fn challenge(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Verify access</title>
 <style nonce="{nonce}">
-:root {{ color-scheme: light dark; font: 16px system-ui, sans-serif; background: transparent; }}
+:root {{ color-scheme: light dark; font: 16px system-ui, sans-serif; background: transparent; scrollbar-width: none; }}
+:root::-webkit-scrollbar {{ display: none; }}
 body {{ margin: 0; background: transparent; }}
 main {{ display: grid; min-height: 100dvh; gap: .75rem; align-content: center; justify-items: center; }}
 </style>
 <script nonce="{nonce}">
 const client = {client};
 let submitting = false;
-function echGateNotify(status) {{
+function echGateNotify(status, reason) {{
     const [frontend, channel] = client;
-    window.parent.postMessage({{ status, channel }}, frontend);
+    window.parent.postMessage({{ status, reason, channel }}, frontend);
 }}
 function echGateInteraction() {{
     echGateNotify("interactive");
 }}
-function echGateFailed() {{
+function echGateFailed(reason) {{
     document.getElementById("challenge-error").hidden = false;
-    echGateNotify("error");
+    echGateNotify("error", reason === "script" ? reason : undefined);
 }}
 function echGateSolved(token) {{
     if (submitting) return;
@@ -495,13 +496,21 @@ function echGateSolved(token) {{
     form.submit();
 }}
 document.addEventListener("error", event => {{
-    if (event.target.id === "challenge-api") echGateFailed();
+    if (event.target.id === "challenge-api") echGateFailed("script");
 }}, true);
+document.addEventListener("load", event => {{
+    if (event.target.id === "challenge-api") echGateNotify("initializing");
+}}, true);
+document.addEventListener("click", event => {{
+    if (event.isTrusted && event.target === document.getElementById("challenge-page")) {{
+        echGateNotify("dismiss");
+    }}
+}});
 echGateNotify("loading");
 </script>
 </head>
 <body>
-<main>
+<main id="challenge-page">
 <p id="challenge-error" role="alert" hidden>Access verification could not start. Reload the page to retry.</p>
 <form id="challenge-form" action="{CHALLENGE}" method="post" hidden>
 <input type="hidden" name="state" value="{state}">
