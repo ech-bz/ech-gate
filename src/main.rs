@@ -1,5 +1,7 @@
+mod adaptive;
 mod challenge;
 
+use adaptive::{AdaptiveChallenges, AdaptiveConfig};
 use anyhow::{Context, Result, bail};
 use axum::{
     Form, Router,
@@ -22,7 +24,7 @@ use std::{
     env, fs,
     net::IpAddr,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{net::TcpListener, sync::Semaphore};
 use url::Url;
@@ -62,6 +64,7 @@ struct Grants {
     used_tokens: HashMap<[u8; 32], u64>,
     client_codes: HashMap<String, ClientCode>,
     progress: HashMap<String, Progress>,
+    adaptive: HashMap<String, AdaptiveChallenges>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -73,6 +76,7 @@ struct Step {
 struct Progress {
     step: Option<Step>,
     expires: u64,
+    rounds: usize,
 }
 
 struct Grant {
@@ -169,11 +173,21 @@ async fn main() -> Result<()> {
             Ok(url::Host::Domain(host)) if host == hostname && host.contains('.') => Ok(host),
             _ => bail!("each verification hostname must be a fully qualified domain name"),
         })
-        .collect::<Result<_>>()?;
+        .collect::<Result<HashSet<_>>>()?;
     let mut key = [0; 32];
     hex::decode_to_slice(read_secret("ECH_GATE_SIGNING_KEY")?, &mut key)
         .context("ECH_GATE_SIGNING_KEY must be 32 bytes encoded as hex")?;
     let providers = providers_from_env()?;
+    let mut grants = Grants::default();
+    if let Some(config) = AdaptiveConfig::from_env()? {
+        let started = Instant::now();
+        for hostname in &hostnames {
+            grants.adaptive.insert(
+                hostname.clone(),
+                AdaptiveChallenges::new(config, providers.len(), started),
+            );
+        }
+    }
     let listener = TcpListener::bind((bind, port)).await?;
     let gate = Arc::new(Gate {
         hostnames,
@@ -181,7 +195,7 @@ async fn main() -> Result<()> {
         random: SystemRandom::new(),
         providers,
         verification_slots: Semaphore::new(32),
-        grants: Mutex::new(Grants::default()),
+        grants: Mutex::new(grants),
     });
     let router = Router::new()
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
@@ -227,6 +241,10 @@ async fn shutdown_signal() {
 }
 
 impl Gate {
+    fn provider(&self, step: &Step) -> &Provider {
+        &self.providers[step.index % self.providers.len()]
+    }
+
     fn random_id(&self) -> GateResult<String> {
         let mut bytes = [0; 24];
         self.random.fill(&mut bytes).map_err(|_| UNAVAILABLE)?;
@@ -332,12 +350,13 @@ impl Grants {
 
     fn advance(
         &mut self,
+        gate: &Gate,
         flow: &Flow,
         step: &Step,
+        state: String,
         token: [u8; 32],
-        next: Option<Step>,
-        now: u64,
-    ) -> GateResult<()> {
+    ) -> GateResult<Response> {
+        let now = now();
         self.check_step(flow, step, now)?;
         self.used_tokens.retain(|_, expires| *expires > now);
         self.progress.retain(|_, progress| progress.expires > now);
@@ -349,15 +368,40 @@ impl Grants {
         {
             return Err(UNAVAILABLE);
         }
+        let instant = Instant::now();
+        let rounds = if step.index == 0 {
+            self.adaptive
+                .get_mut(&flow.hostname)
+                .map_or(gate.providers.len(), |adaptive| {
+                    adaptive.rounds(&flow.hostname, instant)
+                })
+        } else {
+            self.progress.get(&flow.nonce).ok_or(FORBIDDEN)?.rounds
+        };
+        let (next, response) = if step.index + 1 < rounds {
+            let next = Step {
+                index: step.index + 1,
+                nonce: gate.random_id()?,
+            };
+            (Some(next), redirect(&format!("{CHALLENGE}?state={state}"))?)
+        } else {
+            (None, finish_challenge(gate, self, flow, state, now)?)
+        };
         self.used_tokens.insert(token, now.saturating_add(FLOW_TTL));
         self.progress.insert(
             flow.nonce.clone(),
             Progress {
                 step: next,
                 expires: flow.expires,
+                rounds,
             },
         );
-        Ok(())
+        if step.index == 0
+            && let Some(adaptive) = self.adaptive.get_mut(&flow.hostname)
+        {
+            adaptive.record_start(&flow.hostname, instant);
+        }
+        Ok(response)
     }
 }
 
@@ -447,7 +491,7 @@ async fn challenge(
     let flow = gate.flow(&state, client_ip)?;
     gate.challenge_origin(&headers, &flow)?;
     let step = gate.grants.lock().map_err(|_| UNAVAILABLE)?.step(&flow)?;
-    let provider = gate.providers.get(step.index).ok_or(FORBIDDEN)?;
+    let provider = gate.provider(&step);
     let frontend = &flow.client.frontend;
     let nonce = gate.random_id()?;
     let round = Round {
@@ -551,7 +595,7 @@ async fn verify(
     if form.step.as_deref().unwrap_or(&flow.nonce) != step.nonce {
         return Err(FORBIDDEN);
     }
-    let provider = gate.providers.get(step.index).ok_or(FORBIDDEN)?;
+    let provider = gate.provider(&step);
     let round = Round {
         gate: &gate,
         hostname: &flow.hostname,
@@ -564,46 +608,36 @@ async fn verify(
         .map_err(|_| UNAVAILABLE)?;
     let accepted = provider.verify(&round, response).await?;
     drop(slot);
-    if !accepted {
-        if gate.providers.len() > 1 {
-            let response = redirect(&format!("{CHALLENGE}?state={}", form.state))?;
-            let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
-            grants.check_step(&flow, &step, now())?;
-            if let Some(progress) = grants.progress.get_mut(&flow.nonce) {
-                progress.step = Some(Step {
-                    index: 0,
-                    nonce: gate.random_id()?,
-                });
-            }
-            return Ok(response);
-        }
+    if accepted {
+        let token = Sha256::digest(response.as_bytes()).into();
+        return gate
+            .grants
+            .lock()
+            .map_err(|_| UNAVAILABLE)?
+            .advance(&gate, &flow, &step, form.state, token);
+    }
+
+    let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
+    grants.check_step(&flow, &step, now())?;
+    if gate.providers.len() == 1 && grants.adaptive.is_empty() {
         return Err(FORBIDDEN);
     }
-    let token = Sha256::digest(response.as_bytes()).into();
-    if step.index + 1 < gate.providers.len() {
-        let response = redirect(&format!("{CHALLENGE}?state={}", form.state))?;
-        let next = Step {
-            index: step.index + 1,
+    let response = redirect(&format!("{CHALLENGE}?state={}", form.state))?;
+    if let Some(progress) = grants.progress.get_mut(&flow.nonce) {
+        progress.step = Some(Step {
+            index: 0,
             nonce: gate.random_id()?,
-        };
-        gate.grants.lock().map_err(|_| UNAVAILABLE)?.advance(
-            &flow,
-            &step,
-            token,
-            Some(next),
-            now(),
-        )?;
-        return Ok(response);
+        });
     }
-    finish_challenge(&gate, flow, form.state, &step, token)
+    Ok(response)
 }
 
 fn finish_challenge(
     gate: &Gate,
-    flow: Flow,
+    grants: &mut Grants,
+    flow: &Flow,
     state: String,
-    step: &Step,
-    token: [u8; 32],
+    now: u64,
 ) -> GateResult<Response> {
     let code = gate.random_id()?;
     let callback = format!("{}{CALLBACK}?code={code}", flow.origin);
@@ -613,13 +647,10 @@ fn finish_challenge(
         &flow.client.frontend,
         &format!("location.replace({destination});"),
     )?;
-    let now = now();
-    let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
     grants.pending.retain(|_, grant| grant.flow_expires > now);
     if grants.pending.len() >= MAX_GRANTS {
         return Err(UNAVAILABLE);
     }
-    grants.advance(&flow, step, token, None, now)?;
     grants.pending.insert(
         code,
         Grant {
