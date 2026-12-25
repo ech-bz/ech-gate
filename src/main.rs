@@ -3,9 +3,9 @@ mod challenge;
 use anyhow::{Context, Result, bail};
 use axum::{
     Form, Router,
-    extract::{DefaultBodyLimit, Query, State},
+    extract::{DefaultBodyLimit, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    middleware,
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -192,6 +192,7 @@ async fn main() -> Result<()> {
         .route(CLIENT_SESSION, post(client_session))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::map_response(private_response))
+        .layer(middleware::from_fn(log_verification_response))
         .with_state(gate);
     println!("ech-gate: http://{}", listener.local_addr()?);
     axum::serve(listener, router)
@@ -800,6 +801,17 @@ fn redirect(location: &str) -> GateResult<Response> {
         HeaderValue::from_str(location).map_err(|_| BAD_REQUEST)?,
     );
     Ok(response)
+}
+
+async fn log_verification_response(request: Request, next: Next) -> Response {
+    let path = match request.uri().path() {
+        CLIENT => CLIENT,
+        CHALLENGE => CHALLENGE,
+        _ => return next.run(request).await,
+    };
+    let response = next.run(request).await;
+    println!("{path} {}", response.status().as_u16());
+    response
 }
 
 async fn private_response(mut response: Response) -> Response {
