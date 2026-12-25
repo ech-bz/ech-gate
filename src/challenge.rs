@@ -1,7 +1,12 @@
 mod hcaptcha;
 mod turnstile;
 
-use std::{env, net::IpAddr};
+use std::{
+    collections::HashMap,
+    env::{self, VarError},
+    net::IpAddr,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use hcaptcha::HCaptcha;
@@ -19,13 +24,40 @@ pub(crate) struct Widget {
     pub(crate) content_security_policy: String,
 }
 
+pub(crate) fn providers_from_env() -> Result<Vec<Arc<Provider>>> {
+    let order = match env::var("ECH_GATE_PROVIDERS") {
+        Ok(order) => order,
+        Err(VarError::NotPresent) => {
+            let name = env::var("ECH_GATE_PROVIDER")
+                .context("ECH_GATE_PROVIDERS or ECH_GATE_PROVIDER is required")?;
+            return Ok(vec![Arc::new(Provider::from_name(&name)?)]);
+        }
+        Err(error) => return Err(error).context("read ECH_GATE_PROVIDERS"),
+    };
+    let mut loaded = HashMap::new();
+    order
+        .split(',')
+        .map(str::trim)
+        .map(|name| {
+            if name.is_empty() {
+                bail!("ECH_GATE_PROVIDERS must list a provider at every step");
+            }
+            if let Some(provider) = loaded.get(name) {
+                return Ok(Arc::clone(provider));
+            }
+            let provider = Arc::new(Provider::from_name(name)?);
+            loaded.insert(name, Arc::clone(&provider));
+            Ok(provider)
+        })
+        .collect()
+}
+
 impl Provider {
-    pub(crate) fn from_env() -> Result<Self> {
-        let name = env::var("ECH_GATE_PROVIDER").context("ECH_GATE_PROVIDER is required")?;
-        match name.as_str() {
+    fn from_name(name: &str) -> Result<Self> {
+        match name {
             "turnstile" => Ok(Self::Turnstile(Turnstile::from_env()?)),
             "hcaptcha" => Ok(Self::HCaptcha(HCaptcha::from_env()?)),
-            _ => bail!("unsupported ECH_GATE_PROVIDER: {name}"),
+            _ => bail!("unsupported challenge provider: {name}"),
         }
     }
 

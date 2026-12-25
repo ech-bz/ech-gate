@@ -10,7 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use challenge::Provider;
+use challenge::{Provider, providers_from_env};
 use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
@@ -51,7 +51,7 @@ struct Gate {
     hostnames: HashSet<String>,
     key: hmac::Key,
     random: SystemRandom,
-    provider: Provider,
+    providers: Vec<Arc<Provider>>,
     verification_slots: Semaphore,
     grants: Mutex<Grants>,
 }
@@ -61,6 +61,18 @@ struct Grants {
     pending: HashMap<String, Grant>,
     used_tokens: HashMap<[u8; 32], u64>,
     client_codes: HashMap<String, ClientCode>,
+    progress: HashMap<String, Progress>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Step {
+    index: usize,
+    nonce: String,
+}
+
+struct Progress {
+    step: Option<Step>,
+    expires: u64,
 }
 
 struct Grant {
@@ -116,6 +128,7 @@ struct ChallengeQuery {
 #[derive(Deserialize)]
 struct VerifyForm {
     state: String,
+    step: Option<String>,
     response: String,
 }
 
@@ -159,13 +172,13 @@ async fn main() -> Result<()> {
     let mut key = [0; 32];
     hex::decode_to_slice(read_secret("ECH_GATE_SIGNING_KEY")?, &mut key)
         .context("ECH_GATE_SIGNING_KEY must be 32 bytes encoded as hex")?;
-    let provider = Provider::from_env()?;
+    let providers = providers_from_env()?;
     let listener = TcpListener::bind((bind, port)).await?;
     let gate = Arc::new(Gate {
         hostnames,
         key: hmac::Key::new(hmac::HMAC_SHA256, &key),
         random: SystemRandom::new(),
-        provider,
+        providers,
         verification_slots: Semaphore::new(32),
         grants: Mutex::new(Grants::default()),
     });
@@ -297,6 +310,55 @@ impl Gate {
     }
 }
 
+impl Grants {
+    fn step(&self, flow: &Flow) -> GateResult<Step> {
+        match self.progress.get(&flow.nonce) {
+            Some(progress) => progress.step.clone().ok_or(FORBIDDEN),
+            None => Ok(Step {
+                index: 0,
+                nonce: flow.nonce.clone(),
+            }),
+        }
+    }
+
+    fn check_step(&self, flow: &Flow, step: &Step, now: u64) -> GateResult<()> {
+        if flow.expires <= now || self.step(flow)? != *step {
+            return Err(FORBIDDEN);
+        }
+        Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        flow: &Flow,
+        step: &Step,
+        token: [u8; 32],
+        next: Option<Step>,
+        now: u64,
+    ) -> GateResult<()> {
+        self.check_step(flow, step, now)?;
+        self.used_tokens.retain(|_, expires| *expires > now);
+        self.progress.retain(|_, progress| progress.expires > now);
+        if self.used_tokens.contains_key(&token) {
+            return Err(FORBIDDEN);
+        }
+        if self.used_tokens.len() >= MAX_GRANTS
+            || self.progress.len() >= MAX_GRANTS && !self.progress.contains_key(&flow.nonce)
+        {
+            return Err(UNAVAILABLE);
+        }
+        self.used_tokens.insert(token, now.saturating_add(FLOW_TTL));
+        self.progress.insert(
+            flow.nonce.clone(),
+            Progress {
+                step: next,
+                expires: flow.expires,
+            },
+        );
+        Ok(())
+    }
+}
+
 async fn authorize(State(gate): State<Arc<Gate>>, headers: HeaderMap) -> GateResult<Response> {
     let token = field(&headers, "authorization")
         .and_then(|value| value.strip_prefix("EchGate "))
@@ -364,13 +426,16 @@ async fn challenge(
 ) -> GateResult<Response> {
     let flow = gate.flow(&query.state, client_ip(&headers)?)?;
     gate.challenge_origin(&headers, &flow)?;
+    let step = gate.grants.lock().map_err(|_| UNAVAILABLE)?.step(&flow)?;
+    let provider = gate.providers.get(step.index).ok_or(FORBIDDEN)?;
     let frontend = &flow.client.frontend;
     let nonce = gate.random_id()?;
-    let widget = gate.provider.widget(&flow.nonce, &nonce, true);
+    let widget = provider.widget(&step.nonce, &nonce, true);
     let client =
         serde_json::to_string(&(frontend, &flow.client.channel)).map_err(|_| UNAVAILABLE)?;
-    let state = query.state;
     let markup = widget.markup;
+    let step_nonce = step.nonce;
+    let state = query.state;
     let mut response = Html(format!(
         r#"<!doctype html>
 <html lang="en">
@@ -379,12 +444,13 @@ async fn challenge(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Verify access</title>
 <style nonce="{nonce}">
-:root {{ color-scheme: light dark; font: 16px system-ui, sans-serif; }}
+:root {{ color-scheme: light dark; font: 16px system-ui, sans-serif; background: transparent; }}
 body {{ margin: 0; background: transparent; }}
-main {{ display: grid; gap: .75rem; justify-items: start; }}
+main {{ display: grid; min-height: 100dvh; gap: .75rem; align-content: center; justify-items: center; }}
 </style>
 <script nonce="{nonce}">
 const client = {client};
+let submitting = false;
 function echGateNotify(status) {{
     const [frontend, channel] = client;
     window.parent.postMessage({{ status, channel }}, frontend);
@@ -397,6 +463,8 @@ function echGateFailed() {{
     echGateNotify("error");
 }}
 function echGateSolved(token) {{
+    if (submitting) return;
+    submitting = true;
     const form = document.getElementById("challenge-form");
     form.elements.namedItem("response").value = token;
     echGateNotify("connecting");
@@ -405,6 +473,7 @@ function echGateSolved(token) {{
 document.addEventListener("error", event => {{
     if (event.target.id === "challenge-api") echGateFailed();
 }}, true);
+echGateNotify("loading");
 </script>
 </head>
 <body>
@@ -412,6 +481,7 @@ document.addEventListener("error", event => {{
 <p id="challenge-error" role="alert" hidden>Access verification could not start. Reload the page to retry.</p>
 <form id="challenge-form" action="{CHALLENGE}" method="post" hidden>
 <input type="hidden" name="state" value="{state}">
+<input type="hidden" name="step" value="{step_nonce}">
 <input type="hidden" name="response">
 </form>
 {markup}
@@ -439,28 +509,62 @@ async fn verify(
     let client_ip = client_ip(&headers)?;
     let flow = gate.flow(&form.state, client_ip)?;
     gate.challenge_origin(&headers, &flow)?;
-    if form.response.is_empty() {
+    let response = form.response.trim();
+    if response.is_empty() {
         return Err(BAD_REQUEST);
     }
-    let _slot = gate
+    let step = gate.grants.lock().map_err(|_| UNAVAILABLE)?.step(&flow)?;
+    if form.step.as_deref().unwrap_or(&flow.nonce) != step.nonce {
+        return Err(FORBIDDEN);
+    }
+    let provider = gate.providers.get(step.index).ok_or(FORBIDDEN)?;
+    let slot = gate
         .verification_slots
         .try_acquire()
         .map_err(|_| UNAVAILABLE)?;
-    if !gate
-        .provider
-        .verify(&form.response, &flow.hostname, &flow.nonce, client_ip)
-        .await?
-    {
+    let accepted = provider
+        .verify(response, &flow.hostname, &step.nonce, client_ip)
+        .await?;
+    drop(slot);
+    if !accepted {
+        if gate.providers.len() > 1 {
+            let response = redirect(&format!("{CHALLENGE}?state={}", form.state))?;
+            let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
+            grants.check_step(&flow, &step, now())?;
+            if let Some(progress) = grants.progress.get_mut(&flow.nonce) {
+                progress.step = Some(Step {
+                    index: 0,
+                    nonce: gate.random_id()?,
+                });
+            }
+            return Ok(response);
+        }
         return Err(FORBIDDEN);
     }
-    let token = Sha256::digest(form.response.as_bytes()).into();
-    finish_challenge(&gate, flow, form.state, token)
+    let token = Sha256::digest(response.as_bytes()).into();
+    if step.index + 1 < gate.providers.len() {
+        let response = redirect(&format!("{CHALLENGE}?state={}", form.state))?;
+        let next = Step {
+            index: step.index + 1,
+            nonce: gate.random_id()?,
+        };
+        gate.grants.lock().map_err(|_| UNAVAILABLE)?.advance(
+            &flow,
+            &step,
+            token,
+            Some(next),
+            now(),
+        )?;
+        return Ok(response);
+    }
+    finish_challenge(&gate, flow, form.state, &step, token)
 }
 
 fn finish_challenge(
     gate: &Gate,
     flow: Flow,
     state: String,
+    step: &Step,
     token: [u8; 32],
 ) -> GateResult<Response> {
     let code = gate.random_id()?;
@@ -474,16 +578,10 @@ fn finish_challenge(
     let now = now();
     let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
     grants.pending.retain(|_, grant| grant.flow_expires > now);
-    grants.used_tokens.retain(|_, expires| *expires > now);
-    if flow.expires <= now || grants.used_tokens.contains_key(&token) {
-        return Err(FORBIDDEN);
-    }
-    if grants.pending.len() >= MAX_GRANTS || grants.used_tokens.len() >= MAX_GRANTS {
+    if grants.pending.len() >= MAX_GRANTS {
         return Err(UNAVAILABLE);
     }
-    grants
-        .used_tokens
-        .insert(token, now.saturating_add(FLOW_TTL));
+    grants.advance(&flow, step, token, None, now)?;
     grants.pending.insert(
         code,
         Grant {
