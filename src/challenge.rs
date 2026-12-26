@@ -1,3 +1,4 @@
+mod captchala;
 mod gatecha;
 mod hcaptcha;
 mod turnstile;
@@ -11,6 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use axum::body::Bytes;
+use captchala::CaptchaLa;
 use gatecha::Gatecha;
 use hcaptcha::HCaptcha;
 use turnstile::Turnstile;
@@ -18,6 +20,7 @@ use turnstile::Turnstile;
 use crate::{Gate, GateResult};
 
 pub(crate) enum Provider {
+    CaptchaLa(CaptchaLa),
     Gatecha(Gatecha),
     Turnstile(Turnstile),
     HCaptcha(HCaptcha),
@@ -80,11 +83,16 @@ pub(crate) fn providers_from_env() -> Result<Vec<Arc<Provider>>> {
 impl Provider {
     fn from_name(name: &str) -> Result<Self> {
         match name {
+            "captchala" => Ok(Self::CaptchaLa(CaptchaLa::from_env()?)),
             "gatecha" => Ok(Self::Gatecha(Gatecha::from_env()?)),
             "turnstile" => Ok(Self::Turnstile(Turnstile::from_env()?)),
             "hcaptcha" => Ok(Self::HCaptcha(HCaptcha::from_env()?)),
             _ => bail!("unsupported challenge provider: {name}"),
         }
+    }
+
+    pub(crate) fn requires_new_step_on_retry(&self) -> bool {
+        matches!(self, Self::CaptchaLa(_))
     }
 
     pub(crate) async fn script(&self, name: &str) -> GateResult<Option<Bytes>> {
@@ -101,6 +109,7 @@ impl Provider {
         compact: bool,
     ) -> GateResult<Widget> {
         match self {
+            Self::CaptchaLa(provider) => provider.widget(round, script_nonce, compact).await,
             Self::Gatecha(provider) => provider.widget(round, script_nonce).await,
             Self::Turnstile(provider) => Ok(provider.widget(round.nonce, script_nonce, compact)),
             Self::HCaptcha(provider) => Ok(provider.widget(script_nonce, compact)),
@@ -109,6 +118,7 @@ impl Provider {
 
     pub(crate) async fn verify(&self, round: &Round<'_>, response: &str) -> GateResult<bool> {
         match self {
+            Self::CaptchaLa(provider) => provider.verify(round, response).await,
             Self::Gatecha(provider) => provider.verify(round, response).await,
             Self::Turnstile(provider) => {
                 provider

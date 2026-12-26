@@ -618,8 +618,10 @@ async fn verify(
     }
 
     let mut grants = gate.grants.lock().map_err(|_| UNAVAILABLE)?;
-    grants.check_step(&flow, &step, now())?;
-    if gate.providers.len() == 1 && grants.adaptive.is_empty() {
+    let instant = now();
+    grants.check_step(&flow, &step, instant)?;
+    let requires_new_step = provider.requires_new_step_on_retry();
+    if !requires_new_step && gate.providers.len() == 1 && grants.adaptive.is_empty() {
         return Err(FORBIDDEN);
     }
     let response = redirect(&format!("{CHALLENGE}?state={}", form.state))?;
@@ -628,6 +630,24 @@ async fn verify(
             index: 0,
             nonce: gate.random_id()?,
         });
+    } else if requires_new_step {
+        grants
+            .progress
+            .retain(|_, progress| progress.expires > instant);
+        if grants.progress.len() >= MAX_GRANTS {
+            return Err(UNAVAILABLE);
+        }
+        grants.progress.insert(
+            flow.nonce,
+            Progress {
+                step: Some(Step {
+                    index: 0,
+                    nonce: gate.random_id()?,
+                }),
+                expires: flow.expires,
+                rounds: gate.providers.len(),
+            },
+        );
     }
     Ok(response)
 }
